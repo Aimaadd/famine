@@ -1,0 +1,26 @@
+# Convenience wrapper around the Famine image.
+#
+#   docker compose build            # build the linux/amd64 image
+#   docker compose run --rm test    # run tests/run.sh
+#   docker compose run --rm dev     # drop into a shell with the tree mounted
+#
+# The `dev` service bind-mounts the working tree so you can edit on the
+# host and `make && bash tests/run.sh` inside the container without a
+# rebuild.
+services:
+  test:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    platform: linux/amd64
+    image: famine:latest
+
+  dev:
+    image: famine:latest
+    platform: linux/amd64
+    working_dir: /famine
+    volumes:
+      - .:/famine
+    command: bash
+    tty: true
+    stdin_open: true

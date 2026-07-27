@@ -1,0 +1,14 @@
+# Build artifacts - rebuilt inside the image.
+build/
+Famine
+
+# Large, not needed inside the container.
+famine.pdf
+
+# VCS / editor noise.
+.git/
+.gitignore
+.vscode/
+.idea/
+*.swp
+.DS_Store
