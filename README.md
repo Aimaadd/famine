@@ -56,9 +56,9 @@ of those describes a contiguous region of the file that should be
 mapped into the process address space with given permissions. Anything
 not covered by a `PT_LOAD` segment is invisible at runtime.
 
-`PT_NOTE` segments carry vendor metadata (build-id, ABI tag). The
-kernel doesn't map them and nothing crashes if they disappear. That
-makes them an excellent candidate for repurposing.
+`PT_NOTE` segments carry vendor metadata such as build IDs and ABI
+tags. For this coursework technique, one such program-header entry is
+repurposed while the note bytes themselves remain in the file.
 
 ## The PT_NOTE -> PT_LOAD trick
 
@@ -91,14 +91,14 @@ Two non-obvious constraints:
 
 ## The payload
 
-41 bytes total: a 5-byte `jmp rel32` stub that returns control to
-the original `e_entry`, followed by the 35-byte ASCII signature and
-its terminating NUL byte (`5 + 35 + 1 = 41`).
+44 bytes total: a 5-byte `jmp rel32` stub that returns control to
+the original `e_entry`, followed by the 38-byte ASCII signature and
+its terminating NUL byte (`5 + 38 + 1 = 44`).
 
 ```
 +0   E9 rr rr rr rr               ; jmp rel32 -> original e_entry
 +5   "Famine version 1.0 (c)oded by abentaye"
-+40  00                            ; NUL terminator
++43  00                            ; NUL terminator
 ```
 
 We use `jmp rel32` rather than the more common `mov rax, imm64 / jmp
@@ -121,12 +121,21 @@ check the subject text grades against (`strings ... | grep ...`).
 
 ## Directory walk
 
-`opendir(3)` / `readdir(3)` / `closedir(3)` from `<dirent.h>` on the
-two hard-coded paths. Every entry that's not a regular file is
-skipped; everything else is handed to the injector, which itself
-re-validates the file before touching it. No recursion: we deliberately
-stay one level deep so the spread cannot escape the two playground
-directories.
+Each hard-coded directory is opened with `O_DIRECTORY | O_NOFOLLOW`,
+then walked through its pinned descriptor. Entries are inspected and
+opened with `fstatat(AT_SYMLINK_NOFOLLOW)` and `openat(O_NOFOLLOW)`;
+directory and entry symlinks are never followed. No recursion: we
+deliberately stay one level deep so the spread cannot escape the two
+playground directories.
+
+The injector locks and snapshots the source inode, writes the complete
+result to an exclusive same-directory temporary file, syncs it, and
+commits with an atomic `renameat2(RENAME_EXCHANGE)`. The exchanged old
+inode is identity-checked before removal; a mismatch is exchanged back.
+Short writes, `EFBIG`, `ENOSPC`, replacement races, and malformed size
+arithmetic therefore leave the original pathname intact. Ordinary mode
+bits and ownership are retained, while setuid/setgid are deliberately
+cleared because the executable content changed.
 
 ## Layout
 
@@ -139,22 +148,19 @@ famine/
   srcs/main.c          entry / directory walker
   srcs/elf.c           header validation, signature scan, phdr lookup
   srcs/inject.c        PT_NOTE -> PT_LOAD + payload append + e_entry fix
-  tests/prepare.sh     populates /tmp/test{,2} with sample + /bin/ls
+  tests/prepare.sh     creates disposable PIE, ET_EXEC and skip fixtures
   tests/run.sh         runs ./Famine and asserts every observable side effect
-  tests/teardown.sh    empties /tmp/test{,2}
+  tests/teardown.sh    removes only marked coursework fixture directories
 ```
 
 ## Build & test
 
-Linux x86_64 only. The Mac in this repo cannot run the resulting
-binary; we cross-test on a WSL Ubuntu VM.
+Linux x86_64 only. On other hosts, use the `linux/amd64` Docker
+workflow below.
 
 ```
 make                          # builds Famine, no warnings
-bash tests/prepare.sh         # writes /tmp/test/sample and /tmp/test2/ls
-./Famine                      # no output
-bash tests/run.sh             # 'all assertions passed'
-bash tests/teardown.sh        # empties the playgrounds
+make test                     # isolated acceptance test + automatic cleanup
 valgrind --error-exitcode=1 --leak-check=full ./Famine
 ```
 
@@ -193,18 +199,37 @@ tests/run.sh` inside the container without rebuilding the image.
   *not* included; the few structs we need are declared in
   `includes/famine.h`.
 - Only `/tmp/test` and `/tmp/test2` are ever opened. The injector
-  never recurses; the walker has the two paths hard-coded.
-- 64-bit ELF only. 32-bit binaries are silently skipped.
+  never recurses unless `FAMINE_BONUS=1`; the walker has the two paths
+  hard-coded and refuses top-level directory symlinks.
+- 64-bit ELF mandatory; 32-bit i386 ELF supported as a bonus target.
 - Silent: every error path returns 0 from `main()`.
 - Idempotent: signature scan before patching.
 - Each infected binary keeps working. The stub chains back to
   `e_entry` before any other instruction runs.
 
-## Skipped / out of scope
+## Bonuses
 
-- Bonuses (32-bit infection, root recursion, packing, conditional
-  execution, infection of non-ELF files). They will be revisited in
-  later parts of the series.
-- Static binaries with no `PT_NOTE` segment: we silently skip them.
-  Every glibc-linked binary on Ubuntu has at least one, so this is
-  a non-issue for the test corpus.
+Bonuses are gated behind `FAMINE_BONUS=1` where they would change mandatory
+behaviour (recursion, plain-text infection, optional root tree). ELF32 i386
+infection is always active for valid 32-bit targets.
+
+| Bonus | Implementation |
+| --- | --- |
+| 32-bit ELF infection | `famine_elf32_*` + `infect_buffer32()` for i386 ET_EXEC/ET_DYN |
+| Recursive directories | When `FAMINE_BONUS=1`, walk subdirectories under `/tmp/test` and `/tmp/test2` |
+| Root-tree infection | When `FAMINE_BONUS_ROOT` is set (with `FAMINE_BONUS=1`), recursively infect that tree |
+| Non-binary files | When `FAMINE_BONUS=1`, append the signature to non-ELF regular files |
+| Conditional launch | When `FAMINE_BONUS_COND` points to a file, infection runs only if it exists |
+| Packing | `make pack` produces `Famine.packed` via UPX (`upx` in Docker) |
+
+Run bonus tests:
+
+```bash
+make docker-bonus-test
+# or locally inside the container:
+FAMINE_BONUS=1 FAMINE_BONUS_COND=/tmp/.famine-armed \
+  FAMINE_BONUS_ROOT=/tmp/famine-bonus-root ./Famine
+```
+
+Mandatory acceptance (`make docker-test`) never sets `FAMINE_BONUS`, so nested
+plain files and non-ELF targets stay untouched.

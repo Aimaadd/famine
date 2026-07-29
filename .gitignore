@@ -1,9 +1,4 @@
-build/
-Famine
-
-.DS_Store
-*.swp
-*.swo
-
-.vscode/
-.idea/
+# Build outputs
+/build/
+/Famine
+/Famine.packed

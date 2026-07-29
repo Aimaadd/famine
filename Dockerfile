@@ -7,27 +7,33 @@
 #
 #   docker build --platform=linux/amd64 -t famine .
 #   docker run --rm --platform=linux/amd64 famine          # runs tests/run.sh
+#   docker run --rm --platform=linux/amd64 famine bash tests/run_bonus.sh
 #   docker run --rm -it --platform=linux/amd64 famine bash # interactive shell
 FROM debian:bookworm-slim
 
-# build-essential -> gcc, make, libc6-dev (also pulls binutils:
-# readelf, objdump, strings, nm). file(1) is used by the test harness
-# to confirm the ELF class; coreutils (sha256sum) ships in the base.
-RUN apt-get update \
+RUN dpkg --add-architecture i386 \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential \
+        gcc-multilib \
+        libc6-dev-i386 \
         binutils \
         file \
         bash \
         ca-certificates \
+        util-linux \
+        wget \
+        xz-utils \
+    && wget -qO /tmp/upx.tar.xz \
+        https://github.com/upx/upx/releases/download/v4.2.4/upx-4.2.4-amd64_linux.tar.xz \
+    && tar -xJf /tmp/upx.tar.xz -C /tmp \
+    && mv /tmp/upx-4.2.4-amd64_linux/upx /usr/local/bin/upx \
+    && rm -rf /tmp/upx.tar.xz /tmp/upx-4.2.4-amd64_linux \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /famine
 
-# Copy sources first, build once at image-build time.
 COPY . .
 RUN make re
 
-# Default: run the end-to-end acceptance suite. Override with `bash`
-# for an interactive session.
 CMD ["bash", "tests/run.sh"]

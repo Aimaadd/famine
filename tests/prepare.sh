@@ -1,31 +1,110 @@
 #!/usr/bin/env bash
-# Populate /tmp/test and /tmp/test2 with sample 64-bit ELF binaries
-# that Famine can chew on. Idempotent: re-running just re-creates the
-# binaries from scratch.
+# Create disposable fixtures only in the two subject-mandated directories.
 set -euo pipefail
 
-rm -rf /tmp/test /tmp/test2
-mkdir -p /tmp/test /tmp/test2
+marker='.famine-coursework-fixture'
+for dir in /tmp/test /tmp/test2; do
+	if [ -e "$dir" ] || [ -L "$dir" ]; then
+		echo "refusing to replace existing $dir" >&2
+		exit 1
+	fi
+done
+for dir in /tmp/test /tmp/test2; do
+	mkdir -- "$dir"
+	printf '%s\n' "$marker" > "$dir/$marker"
+done
 
 tmpdir=$(mktemp -d)
-trap 'rm -rf "$tmpdir"' EXIT
+trap 'rm -rf -- "$tmpdir"' EXIT
 
 cat > "$tmpdir/sample.c" <<'EOF'
 #include <stdio.h>
 int main(void)
 {
-	printf("hello");
-	return 0;
+	puts(FIXTURE_TEXT);
+	return (FIXTURE_STATUS);
 }
 EOF
 
-# Default Ubuntu gcc emits PIE (ET_DYN); the subject requires we cope
-# with both ET_EXEC and ET_DYN, so we keep the default settings.
-gcc -m64 -O2 -o /tmp/test/sample "$tmpdir/sample.c"
+# Exercise both normal ELF64 executable forms using binaries compiled solely
+# for this test. No host executable is ever copied or modified.
+gcc -m64 -O2 -fPIE -pie -DFIXTURE_TEXT='"pie-ok"' -DFIXTURE_STATUS=0 \
+	-o /tmp/test/pie "$tmpdir/sample.c"
+gcc -m64 -O2 -fno-pie -no-pie -DFIXTURE_TEXT='"exec-ok"' \
+	-DFIXTURE_STATUS=7 -o /tmp/test2/exec "$tmpdir/sample.c"
 
-cp /bin/ls /tmp/test2/ls
-chmod +x /tmp/test2/ls
+cat > "$tmpdir/mutate.c" <<'EOF'
+#include <elf.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
-# Sanity: confirm both targets are 64-bit ELF before handing off.
-file /tmp/test/sample | grep -q 'ELF 64-bit'
-file /tmp/test2/ls   | grep -q 'ELF 64-bit'
+int main(int argc, char **argv)
+{
+	FILE *in;
+	FILE *out;
+	unsigned char *buf;
+	long size;
+	Elf64_Ehdr *eh;
+	Elf64_Phdr *ph;
+	size_t i;
+
+	if (argc != 4)
+		return (1);
+	in = fopen(argv[2], "rb");
+	if (!in || fseek(in, 0, SEEK_END) || (size = ftell(in)) < 0
+		|| fseek(in, 0, SEEK_SET))
+		return (1);
+	buf = malloc((size_t)size);
+	if (!buf || fread(buf, 1, (size_t)size, in) != (size_t)size)
+		return (1);
+	fclose(in);
+	eh = (Elf64_Ehdr *)buf;
+	if (!strcmp(argv[1], "arithmetic"))
+		eh->e_phnum = UINT16_MAX;
+	else {
+		ph = (Elf64_Phdr *)(buf + eh->e_phoff);
+		i = 0;
+		while (i < eh->e_phnum) {
+			if (!strcmp(argv[1], "no-note") && ph[i].p_type == PT_NOTE)
+				ph[i].p_type = PT_NULL;
+			if (!strcmp(argv[1], "no-load") && ph[i].p_type == PT_LOAD)
+				ph[i].p_type = PT_NULL;
+			i++;
+		}
+	}
+	out = fopen(argv[3], "wb");
+	if (!out || fwrite(buf, 1, (size_t)size, out) != (size_t)size
+		|| fclose(out))
+		return (1);
+	free(buf);
+	return (0);
+}
+EOF
+gcc -m64 -O2 -Wall -Wextra -Werror -o "$tmpdir/mutate" "$tmpdir/mutate.c"
+"$tmpdir/mutate" arithmetic /tmp/test/pie /tmp/test2/bad-phdr-arithmetic
+"$tmpdir/mutate" no-note /tmp/test/pie /tmp/test2/missing-note
+"$tmpdir/mutate" no-load /tmp/test/pie /tmp/test2/missing-load
+cp /tmp/test/pie /tmp/test/privileged
+chmod 6755 /tmp/test/privileged
+cp /tmp/test/pie /tmp/test2/sparse-elf
+truncate -s 300M /tmp/test2/sparse-elf
+
+# Regular non-target files, a malformed ELF-looking file, a directory and a
+# symlink must all remain byte-for-byte / structurally unchanged.
+printf 'plain fixture\n' > /tmp/test/plain.txt
+printf '\177ELF\002\001truncated\n' > /tmp/test2/truncated-elf
+printf '\177ELF\001\001\001' > /tmp/test2/elf32
+dd if=/dev/zero bs=1 count=57 status=none >> /tmp/test2/elf32
+printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\002\000\267\000' \
+	> /tmp/test2/aarch64
+dd if=/dev/zero bs=1 count=44 status=none >> /tmp/test2/aarch64
+mkdir /tmp/test/subdir
+printf 'nested fixture\n' > /tmp/test/subdir/nested.txt
+ln -s plain.txt /tmp/test/plain-link
+
+file /tmp/test/pie | grep -q 'ELF 64-bit'
+file /tmp/test2/exec | grep -q 'ELF 64-bit'
+readelf -h /tmp/test/pie | grep -q 'DYN (Position-Independent Executable file)'
+readelf -h /tmp/test2/exec | grep -q 'EXEC (Executable file)'

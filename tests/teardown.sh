@@ -1,7 +1,17 @@
 #!/usr/bin/env bash
-# Wipe the two playground directories. Anything outside /tmp/test*
-# is left untouched - Famine itself is sandboxed to those paths.
+# Remove only directories created by tests/prepare.sh.
 set -euo pipefail
 
-rm -rf /tmp/test /tmp/test2
-mkdir -p /tmp/test /tmp/test2
+marker='.famine-coursework-fixture'
+for dir in /tmp/test /tmp/test2; do
+	if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then
+		continue
+	fi
+	if [ -d "$dir" ] && [ ! -L "$dir" ] \
+		&& [ "$(cat "$dir/$marker" 2>/dev/null || true)" = "$marker" ]; then
+		rm -rf -- "$dir"
+	else
+		echo "refusing to remove non-fixture $dir" >&2
+		exit 1
+	fi
+done
